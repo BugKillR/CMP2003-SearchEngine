@@ -135,555 +135,217 @@ using IndexPtr = unique_ptr<Index, IndexDeleter>;
 // Use Key, Record, and the memory helpers above.
 // BEGIN STUDENT IMPLEMENTATION
 namespace findfast {
-// Small helpers are always inlined: at -O2 the compiler would otherwise call
-// them, and the call itself is a large part of a lookup that takes nanoseconds.
-// Rarely used code is kept out of line so that the inlined fast path stays small.
-#if defined(__GNUC__)
-#define FINDFAST_INLINE __attribute__((always_inline)) inline
-#define FINDFAST_NOINLINE __attribute__((noinline))
-#else
-#define FINDFAST_INLINE inline
-#define FINDFAST_NOINLINE
-#endif
-
-// ===========================================================================
-// Chosen structure: HASH TABLE with open addressing and linear probing.
+// Our structure: a HASH TABLE with OPEN ADDRESSING and QUADRATIC PROBING.
 //
-// Many words differ only in their last two characters (term120, term121, ...,
-// term129). The table therefore keeps one entry, a GROUP, for all words that
-// are equal except for their last two characters:
+// All words are kept in one array of slots. To store a word we compute its
+// hash value and start at slot (hash % capacity). If that slot is taken we
+// jump 1 slot forward, then 2 more, then 3 more, and so on, until we find a
+// free slot. find() follows the same jumps and stops at an empty slot.
 //
-//   group key = the word without its last two characters (empty for a word
-//               shorter than two characters)
-//   code      = the removed characters as one number:
-//               first * 256 + second
+// Why not just go to the next slot every time (linear probing)? Similar words
+// like "term1000", "term1001", ... get hash values that are next to each
+// other, so they fill long blocks of slots. With +1 steps a search must walk
+// through a whole block; with growing steps it gets out of the block quickly.
 //
-// All words of a group have the same length, so a group is identified by its
-// key and that length. put, find and erase hash the group key (multiplication
-// method), find the group by linear probing and then look for the code inside
-// the group.
+// Erased words leave a DELETED mark (a "tombstone") instead of an empty slot,
+// because an empty slot would cut the search path of the words after it.
 //
-// Every slot of the table also has a one-byte TAG: 0 for an empty slot,
-// otherwise 7 bits computed from the key of the group in it. A search compares tags
-// first and reads a group only when its tag matches, so a slot that holds
-// another group usually costs one byte.
-//
-// A group stores its words in one of two layouts:
-//   SORTED ARRAY  the codes in increasing order, each with its list ID.
-//                 Binary search finds a code. A new code is inserted by
-//                 shifting the larger codes one place right (the inner step
-//                 of insertion sort). A full array is copied into one twice
-//                 as large (dynamic array).
-//   TABLE         a 2D direct-address table: row = first removed character,
-//                 column = second removed character, covering only the
-//                 characters that occur. One bit per cell says whether the
-//                 cell holds a word. A SORTED ARRAY becomes a TABLE when it
-//                 is full and the table needs about as much memory as the
-//                 grown array would, or already at 8 or 16 words when the
-//                 table would be at least half full.
-//
-// Each word is an owned copy: its group key is stored once per group and its
-// last two characters are stored as its code.
-//
-// n = stored words, g = words in the word's group, L = word length.
-//   find   O(L) to hash + O(log g) binary search (O(1) in a TABLE), expected
-//   put    as find, + O(g) shifting in a SORTED ARRAY (O(1) in a TABLE)
-//   erase  as find, + O(g) shifting in a SORTED ARRAY (O(1) in a TABLE)
-// Memory: a 16-byte header and one key copy per group, 6 bytes per word in a
-// SORTED ARRAY, 4 bytes and 1 bit per cell in a TABLE, and 9 bytes per
-// hash-table slot (group address + tag).
-// ===========================================================================
+// The table is never allowed to be more than 3/4 full. When it is, we build a
+// new array (twice as big if needed) and move every word into it. This keeps
+// the search paths short, so put, find and erase take O(1) time on average.
+// The capacity is always 16, 32, 64, ... and with these sizes the jumps
+// 1, 2, 3, ... visit every slot, so a free slot is always found.
 class StudentIndex final : public Index {
-    // ----- TASK 1: fields and private helpers ---------------------------------------
-    // A group is one block of tracked memory: this header, then the group key,
-    // then the words.
-    struct Group {
-        uint32_t length;    // length of every word in the group
-        uint32_t count;     // words in the group
-        uint32_t capacity;  // SORTED ARRAY: room for words; TABLE: number of cells
-        uint8_t row_lo;     // TABLE: first removed character of row 0
-        uint8_t col_lo;     // TABLE: second removed character of column 0
-        uint8_t rows;       // TABLE: number of rows (1..255)
-        uint8_t cols;       // TABLE: number of columns (1..255); 0 = SORTED ARRAY
+    // TASK 1: Add fields and private helpers for your chosen structure.
+    enum SlotState : unsigned char { EMPTY, USED, DELETED };
+
+    struct Slot {
+        Record record;            // the owned word and its list id
+        uint32_t hash = 0;        // hash of the word, saved so we do not compute it again
+        SlotState state = EMPTY;
     };
 
-    // A word split into its group key and its code.
-    struct Parts {
-        const char* key;    // the group key: the word's first key_len characters
-        size_t key_len;
-        size_t length;      // the word's length
-        unsigned code;
-        uint64_t last;      // piece() of the key's last (up to 8) characters
-        uint32_t hash;      // hash of the group key
-        unsigned char tag;  // tag of the group key
-    };
+    static const size_t START_CAPACITY = 16;
 
-    // The smallest and largest first and second removed characters of some words.
-    struct Range {
-        unsigned row_min, row_max, col_min, col_max;
-        size_t cells() const { return size_t(row_max - row_min + 1) * (col_max - col_min + 1); }
-        bool fits() const { return row_max - row_min < 255 && col_max - col_min < 255; }
-    };
+    Slot* slots;           // the table
+    size_t capacity;       // number of slots in the table
+    size_t wordCount;      // slots in state USED
+    size_t deletedCount;   // slots in state DELETED
 
-    // The hash table is one block: the group addresses of all slots, then one
-    // tag per slot.
-    Group** slots_ = nullptr;
-    // 32-bit counters keep the index object at 32 bytes; an index with more
-    // than 4 billion words would not fit in memory anyway.
-    uint32_t mask_ = 0;         // table size - 1 (the size is a power of two)
-    uint32_t shift_ = 32;       // 32 - log2(table size): hash >> shift_ is a slot
-    uint32_t groups_ = 0;       // groups in the table
-    uint32_t words_ = 0;        // words stored, returned by size()
-
-    static constexpr uint32_t kFirstCapacity = 32;   // a new group's SORTED ARRAY
-
-    // ----- memory layout of a group --------------------------------------------------
-    // [Group][key, padded to a multiple of 4][list IDs][codes (ARRAY) or used bits (TABLE)]
-    FINDFAST_INLINE static size_t pad4(size_t n) { return (n + 3) & ~size_t{3}; }
-    FINDFAST_INLINE static size_t key_len_of(const Group* g) { return g->length < 2 ? 0 : g->length - 2; }
-    FINDFAST_INLINE static char* key_of(Group* g) { return reinterpret_cast<char*>(g + 1); }
-    // The callers pass the group's key length (they know it already).
-    FINDFAST_INLINE static uint32_t* values_of(Group* g, size_t key_len) {
-        return reinterpret_cast<uint32_t*>(key_of(g) + pad4(key_len));
-    }
-    FINDFAST_INLINE static uint16_t* codes_of(Group* g, size_t key_len) {      // SORTED ARRAY only
-        return reinterpret_cast<uint16_t*>(values_of(g, key_len) + g->capacity);
-    }
-    FINDFAST_INLINE static unsigned char* used_of(Group* g, size_t key_len) { // TABLE only
-        return reinterpret_cast<unsigned char*>(values_of(g, key_len) + g->capacity);
-    }
-    static size_t array_bytes(size_t key_len, size_t capacity) {
-        return sizeof(Group) + pad4(key_len) + capacity * (sizeof(uint32_t) + sizeof(uint16_t));
-    }
-    static size_t table_bytes(size_t key_len, size_t cells) {
-        return sizeof(Group) + pad4(key_len) + cells * sizeof(uint32_t) + (cells + 7) / 8;
-    }
-    FINDFAST_INLINE static unsigned min_of(unsigned a, unsigned b) { return a < b ? a : b; }
-    FINDFAST_INLINE static unsigned max_of(unsigned a, unsigned b) { return a > b ? a : b; }
-
-    // ----- hashing -------------------------------------------------------------------
-    FINDFAST_INLINE static uint64_t load8(const char* p) {
-        uint64_t v;
-        char_traits<char>::copy(reinterpret_cast<char*>(&v), p, 8);
-        return v;
-    }
-    FINDFAST_INLINE static uint64_t load4(const char* p) {
-        uint32_t v;
-        char_traits<char>::copy(reinterpret_cast<char*>(&v), p, 4);
-        return v;
-    }
-    // The n <= 8 characters at p as one number. For 4..8 characters it reads
-    // the first 4 and the last 4 (the two reads overlap when n < 8): for a
-    // given n this still identifies the characters exactly.
-    FINDFAST_INLINE static uint64_t piece(const char* p, size_t n) {
-        if (n >= 4) return load4(p) | (load4(p + n - 4) << 32);
-        return short_piece(p, n);
-    }
-    FINDFAST_NOINLINE static uint64_t short_piece(const char* p, size_t n) {   // 0..3 characters (rare)
-        uint64_t v = 0;
-        for (size_t i = 0; i < n; ++i) v |= uint64_t(static_cast<unsigned char>(p[i])) << (8 * i);
-        return v;
-    }
-    // Multiplication method (Fibonacci hashing): the key is mixed in 8
-    // characters at a time, each step multiplying by a large odd constant.
-    // `last` is piece() of the key's last 1..8 characters. The result is the
-    // mixed key; hash_of and tag_of turn it into the hash and the tag.
-    static constexpr uint64_t kGolden = 0x9E3779B97F4A7C15ull;   // 2^64 / golden ratio, odd
-    FINDFAST_INLINE static uint64_t mix_key(const char* p, size_t n, size_t length, uint64_t last) {
-        uint64_t h = (uint64_t(length) + 1) * kGolden;
-        for (; n > 8; p += 8, n -= 8) h = (h ^ (h >> 29) ^ load8(p)) * kGolden;
-        return h ^ (h >> 29) ^ last;
-    }
-    // The high bits of a product depend on every bit of the key, so the hash
-    // is the top half of the product and the slot is its top bits (slot_of).
-    FINDFAST_INLINE static uint32_t hash_of(uint64_t mixed) { return uint32_t((mixed * kGolden) >> 32); }
-    FINDFAST_INLINE size_t slot_of(uint32_t hash) const { return hash >> shift_; }
-    // Tag of a used slot: the top 7 bits of a second product (another odd
-    // constant, so the tag does not repeat the slot number), plus the top bit
-    // so that it is never 0.
-    FINDFAST_INLINE static unsigned char tag_of(uint64_t mixed) {
-        return static_cast<unsigned char>(((mixed * 0xC2B2AE3D27D4EB4Full) >> 57) | 0x80u);
-    }
-    FINDFAST_INLINE unsigned char* tags() const { return reinterpret_cast<unsigned char*>(slots_ + size_t(mask_) + 1); }
-
-    FINDFAST_INLINE static Parts split(string_view word) {
-        Parts s;
-        const size_t n = word.size();
-        s.key = word.data();
-        s.length = n;
-        if (n >= 2) {
-            s.key_len = n - 2;
-            s.code = unsigned(static_cast<unsigned char>(word[n - 2])) << 8 | static_cast<unsigned char>(word[n - 1]);
-        } else {
-            s.key_len = 0;
-            s.code = n ? static_cast<unsigned char>(word[0]) : 0u;
+    // Polynomial hash: every character is added after multiplying by 31.
+    // The unsigned number wraps around when it gets too big, which is fine.
+    static uint32_t hashOf(string_view word) {
+        uint32_t hashValue = 0;
+        for (char character : word) {
+            hashValue = hashValue * 31 + (unsigned char)character;
         }
-        const size_t tail = s.key_len == 0 ? 0 : (s.key_len - 1) % 8 + 1;   // characters in the last piece
-        s.last = piece(s.key + s.key_len - tail, tail);
-        const uint64_t mixed = mix_key(s.key, s.key_len, s.length, s.last);
-        s.hash = hash_of(mixed);
-        s.tag = tag_of(mixed);
-        return s;
+        return hashValue;
     }
 
-    // The hash of a stored group, computed again from its key (used when the
-    // table grows or a group moves).
-    static uint32_t group_hash(Group* g) {
-        const size_t key_len = key_len_of(g);
-        const size_t tail = key_len == 0 ? 0 : (key_len - 1) % 8 + 1;
-        return hash_of(mix_key(key_of(g), key_len, g->length, piece(key_of(g) + key_len - tail, tail)));
+    // Quadratic probing: the step grows by one on every jump.
+    size_t nextPosition(size_t position, size_t step) const {
+        return (position + step) % capacity;
     }
 
-    FINDFAST_INLINE static bool same_key(Group* g, const Parts& s) {
-        if (g->length != s.length) return false;
-        const char* a = key_of(g);
-        const char* b = s.key;
-        size_t n = s.key_len;
-        for (; n > 8; a += 8, b += 8, n -= 8)
-            if (load8(a) != load8(b)) return false;
-        return piece(a, n) == s.last;
-    }
-
-    // Linear probing: the slot holding the word's group, or the empty slot
-    // where that group would go. The table always has empty slots (load <= 3/4).
-    FINDFAST_INLINE size_t probe(const Parts& s) const {
-        const unsigned char* tag = tags();
-        size_t i = slot_of(s.hash);
-        while (tag[i]) {
-            if (tag[i] == s.tag && same_key(slots_[i], s)) return i;
-            i = (i + 1) & mask_;
+    // memory::allocate only gives raw bytes, so an empty Slot is built in
+    // every place of the array with placement new.
+    static Slot* makeEmptySlots(size_t slotCount) {
+        Slot* newSlots = static_cast<Slot*>(memory::allocate(slotCount * sizeof(Slot)));
+        for (size_t index = 0; index < slotCount; index++) {
+            new (&newSlots[index]) Slot();
         }
-        return i;
+        return newSlots;
     }
 
-    // Binary search: the first position whose code is >= code. Each step
-    // halves the range [base, base + len); the comparison only selects the
-    // next base, so the compiler needs no jump that could be mispredicted.
-    FINDFAST_INLINE static uint32_t lower_bound(const uint16_t* codes, uint32_t count, unsigned code) {
-        if (!count) return 0;
-        const uint16_t* base = codes;
-        uint32_t len = count;
-        while (len > 1) {
-            const uint32_t half = len / 2;
-            base = base[half] < code ? base + half : base;
-            len -= half;
-        }
-        return uint32_t(base - codes) + (*base < code ? 1u : 0u);
-    }
-
-    // TABLE cell of a code, or -1 when the code is outside the table.
-    FINDFAST_INLINE static long cell_of(Group* g, unsigned code) {
-        const unsigned r = (code >> 8) - g->row_lo, c = (code & 0xFFu) - g->col_lo;
-        if (r >= g->rows || c >= g->cols) return -1;
-        return long(r * g->cols + c);
-    }
-
-    // ----- creating and growing groups -----------------------------------------------
-    // A new group with no words in `bytes` bytes of tracked memory: header and key.
-    static Group* new_group(size_t length, const char* key, size_t key_len, size_t bytes) {
-        Group* g = ::new (memory::allocate(bytes)) Group{};
-        g->length = uint32_t(length);
-        if (key_len) char_traits<char>::copy(key_of(g), key, key_len);
-        return g;
-    }
-
-    // Calls visit(code, list ID) for every word of a group, in increasing code
-    // order (a TABLE is read row by row, which is also increasing code order).
-    template <class Visit>
-    static void for_each_word(Group* g, Visit visit) {
-        const size_t key_len = key_len_of(g);
-        const uint32_t* values = values_of(g, key_len);
-        if (!g->cols) {
-            const uint16_t* codes = codes_of(g, key_len);
-            const uint32_t count = g->count;
-            for (uint32_t i = 0; i < count; ++i) visit(unsigned(codes[i]), values[i]);
-            return;
-        }
-        const unsigned char* bits = used_of(g, key_len);
-        const unsigned rows = g->rows, cols = g->cols, row_lo = g->row_lo, col_lo = g->col_lo;
-        size_t cell = 0;
-        for (unsigned r = 0; r < rows; ++r)
-            for (unsigned c = 0; c < cols; ++c, ++cell)
-                if ((bits[cell >> 3] >> (cell & 7)) & 1u) visit(((row_lo + r) << 8) | (col_lo + c), values[cell]);
-    }
-
-    // The range of a group's words together with one more code.
-    static Range range_of(Group* g, size_t key_len, unsigned code) {
-        Range r{code >> 8, code >> 8, code & 0xFFu, code & 0xFFu};
-        if (g->cols) {                          // a TABLE covers all its words
-            r.row_min = min_of(r.row_min, g->row_lo);
-            r.row_max = max_of(r.row_max, g->row_lo + g->rows - 1u);
-            r.col_min = min_of(r.col_min, g->col_lo);
-            r.col_max = max_of(r.col_max, g->col_lo + g->cols - 1u);
-        } else if (g->count) {
-            const uint16_t* codes = codes_of(g, key_len);
-            const uint32_t count = g->count;
-            r.row_min = min_of(r.row_min, codes[0] >> 8u);           // the codes are sorted, so the first
-            r.row_max = max_of(r.row_max, codes[count - 1] >> 8u);   // and the last code have the extreme rows
-            for (uint32_t i = 0; i < count; ++i) {
-                r.col_min = min_of(r.col_min, codes[i] & 0xFFu);
-                r.col_max = max_of(r.col_max, codes[i] & 0xFFu);
+    // Returns the slot that holds the word, or capacity if it is not stored.
+    // The saved hashes are compared first; the characters are compared only
+    // when the hashes are equal.
+    size_t positionOf(string_view word, uint32_t wordHash) const {
+        size_t position = wordHash % capacity;
+        size_t step = 0;
+        while (slots[position].state != EMPTY) {
+            const Slot& slot = slots[position];
+            if (slot.state == USED && slot.hash == wordHash && slot.record.word.view() == word) {
+                return position;
             }
+            step++;
+            position = nextPosition(position, step);
         }
-        return r;
+        return capacity;
     }
 
-    // A SORTED ARRAY with 7 or 15 words: would a TABLE with the new word be
-    // at least half full and not larger than the array?
-    static bool dense(Group* g, const Parts& s) {
-        const Range r = range_of(g, s.key_len, s.code);
-        return r.fits() && 2 * (size_t(g->count) + 1) >= r.cells() &&
-               table_bytes(s.key_len, r.cells()) <= array_bytes(s.key_len, g->capacity);
-    }
+    // Builds a new table with newCapacity slots and moves every stored word
+    // into it (rehashing). Tombstones are not copied, so they disappear.
+    void rebuild(size_t newCapacity) {
+        Slot* newSlots = makeEmptySlots(newCapacity);
+        Slot* oldSlots = slots;
+        size_t oldCapacity = capacity;
 
-    // Replaces the group in `slot` by a new group holding all its words and
-    // the new one. Called when the group cannot take the new word in place
-    // (its SORTED ARRAY is full, or the code is outside its TABLE), or with
-    // to_table = true when dense() said yes. Otherwise the new group uses the
-    // layout that needs less memory: a SORTED ARRAY twice as large, or a
-    // TABLE just large enough for the characters that occur.
-    void rebuild(size_t slot, const Parts& s, ListId list, bool to_table) {
-        Group* old = slots_[slot];
-        const uint32_t n = old->count + 1;      // words after adding the new one
-        const size_t key_len = s.key_len;
-        const Range r = range_of(old, key_len, s.code);
-        const size_t cells = r.cells();
-        uint32_t capacity = old->cols ? kFirstCapacity : old->capacity * 2;
-        while (capacity < n) capacity *= 2;
-        // A TABLE up to 10% larger than the grown array is still chosen: its
-        // O(1) access is faster than binary search and shifting.
-        if (!to_table)
-            to_table = r.fits() && table_bytes(key_len, cells) * 10 <= array_bytes(key_len, capacity) * 11;
+        slots = newSlots;
+        capacity = newCapacity;
+        deletedCount = 0;
 
-        Group* g;
-        if (to_table) {
-            g = new_group(old->length, key_of(old), key_len, table_bytes(key_len, cells));
-            g->capacity = uint32_t(cells);
-            g->row_lo = uint8_t(r.row_min);
-            g->col_lo = uint8_t(r.col_min);
-            g->rows = uint8_t(r.row_max - r.row_min + 1);
-            g->cols = uint8_t(r.col_max - r.col_min + 1);
-            uint32_t* values = values_of(g, key_len);
-            unsigned char* bits = used_of(g, key_len);
-            char_traits<char>::assign(reinterpret_cast<char*>(bits), (cells + 7) / 8, '\0');
-            const size_t cols = g->cols;
-            const auto set_cell = [&](unsigned code, uint32_t value) {
-                const size_t cell = ((code >> 8) - r.row_min) * cols + ((code & 0xFFu) - r.col_min);
-                values[cell] = value;
-                bits[cell >> 3] = static_cast<unsigned char>(bits[cell >> 3] | (1u << (cell & 7)));
-            };
-            for_each_word(old, set_cell);
-            set_cell(s.code, list);
-        } else {
-            g = new_group(old->length, key_of(old), key_len, array_bytes(key_len, capacity));
-            g->capacity = capacity;
-            uint16_t* codes = codes_of(g, key_len);
-            uint32_t* values = values_of(g, key_len);
-            uint32_t k = 0;                     // words copied so far
-            bool added = false;                 // is the new word in place?
-            for_each_word(old, [&](unsigned code, uint32_t value) {
-                if (!added && s.code < code) {  // the new word goes before this one
-                    codes[k] = uint16_t(s.code);
-                    values[k++] = list;
-                    added = true;
-                }
-                codes[k] = uint16_t(code);
-                values[k++] = value;
-            });
-            if (!added) {
-                codes[k] = uint16_t(s.code);
-                values[k] = list;
+        for (size_t oldPosition = 0; oldPosition < oldCapacity; oldPosition++) {
+            Slot& oldSlot = oldSlots[oldPosition];
+            if (oldSlot.state != USED) continue;
+
+            size_t position = oldSlot.hash % capacity;
+            size_t step = 0;
+            while (slots[position].state == USED) {
+                step++;
+                position = nextPosition(position, step);
             }
+            // moving a Record moves the owned characters, nothing is copied
+            slots[position].record = move(oldSlot.record);
+            slots[position].hash = oldSlot.hash;
+            slots[position].state = USED;
         }
-        g->count = n;
-        memory::deallocate(old);
-        slots_[slot] = g;
-        ++words_;
+        memory::deallocate(oldSlots);
     }
 
-    // ----- the hash table itself -----------------------------------------------------
-    // Doubles the table (8 slots at first) and puts every group back. The
-    // hash of each group is computed again from its key.
-    void grow_table() {
-        const size_t old_size = slots_ ? mask_ + 1 : 0;
-        const size_t new_size = old_size ? old_size * 2 : 8;
-        unsigned new_shift = 32;
-        for (size_t size = new_size; size > 1; size /= 2) --new_shift;
-        auto** fresh = static_cast<Group**>(memory::allocate(new_size * (sizeof(Group*) + 1)));
-        unsigned char* fresh_tags = reinterpret_cast<unsigned char*>(fresh + new_size);
-        char_traits<char>::assign(reinterpret_cast<char*>(fresh_tags), new_size, '\0');
-        const unsigned char* old_tags = slots_ ? tags() : nullptr;
-        for (size_t i = 0; i < old_size; ++i) {
-            if (!old_tags[i]) continue;
-            size_t j = group_hash(slots_[i]) >> new_shift;
-            while (fresh_tags[j]) j = (j + 1) & (new_size - 1);
-            fresh[j] = slots_[i];
-            fresh_tags[j] = old_tags[i];
+    // Frees every stored word and the table itself.
+    void releaseAll() {
+        for (size_t position = 0; position < capacity; position++) {
+            // giving the slot an empty Key frees the characters of the old one
+            slots[position].record.word = Key();
         }
-        memory::deallocate(slots_);
-        slots_ = fresh;
-        mask_ = uint32_t(new_size - 1);
-        shift_ = new_shift;
-    }
-
-    // Removes the group in `slot`. With linear probing, the groups after it in
-    // the same run are put back so that no search stops too early.
-    void remove_group(size_t slot) {
-        unsigned char* tag = tags();
-        memory::deallocate(slots_[slot]);
-        tag[slot] = 0;
-        --groups_;
-        for (size_t j = (slot + 1) & mask_; tag[j]; j = (j + 1) & mask_) {
-            Group* g = slots_[j];
-            const unsigned char t = tag[j];
-            tag[j] = 0;
-            size_t k = slot_of(group_hash(g));
-            while (tag[k]) k = (k + 1) & mask_;
-            slots_[k] = g;
-            tag[k] = t;
-        }
-    }
-
-    void release() {
-        if (slots_) {
-            const unsigned char* tag = tags();
-            for (size_t i = 0; i <= mask_; ++i)
-                if (tag[i]) memory::deallocate(slots_[i]);
-            memory::deallocate(slots_);
-        }
-        slots_ = nullptr;
-        mask_ = groups_ = words_ = 0;
-        shift_ = 32;
+        memory::deallocate(slots);
+        slots = nullptr;
+        capacity = 0;
+        wordCount = 0;
+        deletedCount = 0;
     }
 
 public:
     StudentIndex() {
-        // TASK 2: an empty index owns no memory; the table is made by the first put.
+        // TASK 2: Set up an empty structure.
+        // The table is created by the first put, so an empty index uses no memory.
+        slots = nullptr;
+        capacity = 0;
+        wordCount = 0;
+        deletedCount = 0;
     }
     StudentIndex(const StudentIndex&) = delete;
     StudentIndex& operator=(const StudentIndex&) = delete;
 
     void put(string_view word, ListId list) override {
-        // TASK 3: give the word a new list ID, or add it to its group.
-        const Parts s = split(word);
-        size_t slot = slots_ ? probe(s) : 0;
-        if (!slots_ || !tags()[slot]) {                     // the word's group is new
-            if (!slots_ || (size_t(groups_) + 1) * 4 > (size_t(mask_) + 1) * 3) {
-                grow_table();                                // keep the load <= 3/4
-                slot = probe(s);
-            }
-            Group* g = new_group(s.length, s.key, s.key_len, array_bytes(s.key_len, kFirstCapacity));
-            g->capacity = kFirstCapacity;
-            slots_[slot] = g;
-            tags()[slot] = s.tag;
-            ++groups_;
+        // TASK 3: Insert an owned key or update its existing value.
+        if (slots == nullptr) {
+            slots = makeEmptySlots(START_CAPACITY);
+            capacity = START_CAPACITY;
         }
-        Group* g = slots_[slot];
-        if (g->cols) {                                       // TABLE
-            const long cell = cell_of(g, s.code);
-            if (cell >= 0) {
-                unsigned char& bits = used_of(g, s.key_len)[cell >> 3];
-                const unsigned bit = 1u << (cell & 7);
-                if (!(bits & bit)) {                         // a new word
-                    bits = static_cast<unsigned char>(bits | bit);
-                    ++g->count;
-                    ++words_;
-                }
-                values_of(g, s.key_len)[cell] = list;
-                return;
-            }
-        } else {                                             // SORTED ARRAY
-            uint16_t* codes = codes_of(g, s.key_len);
-            uint32_t* values = values_of(g, s.key_len);
-            const uint32_t count = g->count;
-            // A code larger than the last one belongs at the end: no search needed.
-            const uint32_t i = count && s.code > codes[count - 1] ? count : lower_bound(codes, count, s.code);
-            if (i < count && codes[i] == s.code) {           // the word exists: new list ID
-                values[i] = list;
-                return;
-            }
-            if (count < g->capacity) {
-                if ((count == 7 || count == 15) && dense(g, s)) {   // the 8th or 16th word
-                    rebuild(slot, s, list, true);
-                    return;
-                }
-                for (uint32_t j = count; j > i; --j) {       // insert, shifting larger codes right
-                    codes[j] = codes[j - 1];
-                    values[j] = values[j - 1];
-                }
-                codes[i] = uint16_t(s.code);
-                values[i] = list;
-                g->count = count + 1;
-                ++words_;
-                return;
+
+        uint32_t wordHash = hashOf(word);
+
+        // the word is already stored: only its list id changes
+        size_t existing = positionOf(word, wordHash);
+        if (existing != capacity) {
+            slots[existing].record.list = list;
+            return;
+        }
+
+        // a new word: first make sure the table stays at most 3/4 full
+        if ((wordCount + deletedCount + 1) * 4 > capacity * 3) {
+            if ((wordCount + 1) * 2 > capacity) {
+                rebuild(capacity * 2);   // really full: double the size
+            } else {
+                rebuild(capacity);       // mostly tombstones: same size is enough
             }
         }
-        rebuild(slot, s, list, false);                       // full array, or code outside the table
+
+        // the first slot on the path that is EMPTY or DELETED gets the word
+        size_t position = wordHash % capacity;
+        size_t step = 0;
+        while (slots[position].state == USED) {
+            step++;
+            position = nextPosition(position, step);
+        }
+        if (slots[position].state == DELETED) deletedCount--;
+
+        slots[position].record = Record(word, list);   // Key makes its own copy
+        slots[position].hash = wordHash;
+        slots[position].state = USED;
+        wordCount++;
     }
 
     bool find(string_view word, ListId& result) override {
-        // TASK 4: result is written only when the word is found.
-        if (!words_) return false;
-        const Parts s = split(word);
-        const size_t slot = probe(s);
-        if (!tags()[slot]) return false;
-        Group* g = slots_[slot];
-        if (g->cols) {
-            const long cell = cell_of(g, s.code);
-            if (cell < 0 || !((used_of(g, s.key_len)[cell >> 3] >> (cell & 7)) & 1u)) return false;
-            result = values_of(g, s.key_len)[cell];
-            return true;
-        }
-        const uint16_t* codes = codes_of(g, s.key_len);
-        const uint32_t i = lower_bound(codes, g->count, s.code);
-        if (i == g->count || codes[i] != s.code) return false;
-        result = values_of(g, s.key_len)[i];
+        // TASK 4: Return the value on a hit and leave the output alone on a miss.
+        if (slots == nullptr) return false;
+
+        size_t position = positionOf(word, hashOf(word));
+        if (position == capacity) return false;
+
+        result = slots[position].record.list;
         return true;
     }
 
     bool erase(string_view word) override {
-        // TASK 5: remove the word; a group that becomes empty leaves the table.
-        if (!words_) return false;
-        const Parts s = split(word);
-        const size_t slot = probe(s);
-        if (!tags()[slot]) return false;
-        Group* g = slots_[slot];
-        if (g->cols) {
-            const long cell = cell_of(g, s.code);
-            if (cell < 0) return false;
-            unsigned char& bits = used_of(g, s.key_len)[cell >> 3];
-            const unsigned bit = 1u << (cell & 7);
-            if (!(bits & bit)) return false;
-            bits = static_cast<unsigned char>(bits & ~bit);
-        } else {
-            uint16_t* codes = codes_of(g, s.key_len);
-            uint32_t* values = values_of(g, s.key_len);
-            const uint32_t count = g->count;
-            const uint32_t i = lower_bound(codes, count, s.code);
-            if (i == count || codes[i] != s.code) return false;
-            for (uint32_t j = i + 1; j < count; ++j) {       // shift larger codes left
-                codes[j - 1] = codes[j];
-                values[j - 1] = values[j];
-            }
-        }
-        --words_;
-        if (--g->count == 0) remove_group(slot);
+        // TASK 5: Remove the key and release its owned storage.
+        if (slots == nullptr) return false;
+
+        size_t position = positionOf(word, hashOf(word));
+        if (position == capacity) return false;
+
+        slots[position].record.word = Key();   // frees the characters
+        slots[position].state = DELETED;       // tombstone keeps the path unbroken
+        wordCount--;
+        deletedCount++;
         return true;
     }
 
     size_t size() const override {
-        // TASK 6
-        return words_;
+        // TASK 6: Return the number of distinct words.
+        return wordCount;
     }
 
     void clear() override {
-        // TASK 7: free every group and the table.
-        release();
+        // TASK 7: Release storage and reset the fields for reuse.
+        releaseAll();
     }
 
     ~StudentIndex() override {
-        // TASK 8
-        release();
+        // TASK 8: Release all remaining storage.
+        releaseAll();
     }
 };
 
