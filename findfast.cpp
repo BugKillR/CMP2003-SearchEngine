@@ -136,60 +136,88 @@ using IndexPtr = unique_ptr<Index, IndexDeleter>;
 // BEGIN STUDENT IMPLEMENTATION
 namespace findfast {
 // Structure: hash table with separate chaining (Malik, Chapter 9).
-// The table is an array of buckets. Each bucket is the head of a singly
-// linked list of nodes, and each node holds one record (owned word + list ID).
-// Words with the same hash index share one bucket and are found by walking
-// that short list.
+// Many words are "text + number", such as "term1234". Words with the same text
+// whose numbers fall into the same block of 64 are stored together in one
+// GROUP, so the text is stored once per group instead of once per word.
+// Example: "term0" ... "term62" -> group (text "term", block 0).
+// Each bucket of the table is a linked list of groups.
 class StudentIndex final : public Index {
     // TASK 1: Add fields and private helpers for your chosen structure.
-    struct Node {
-        Record record;   // owned copy of the word and its list ID
-        Node* next;      // next node in the same bucket, or nullptr
-        Node(string_view word, ListId list, Node* after) : record(word, list), next(after) {}
+    static constexpr size_t kGroupSize = 64;          // words per group
+    static constexpr size_t kMaxDigits = 9;           // longer numbers are kept as text
+    static constexpr size_t kFirstBucketCount = 8;    // table size after the first put
+
+    struct Group {
+        Key text;                    // owned copy of the text part of the words
+        size_t block;                // number / kGroupSize
+        size_t count = 0;            // how many places are used
+        bool used[kGroupSize] = {};  // used[place]: is there a word in this place?
+        ListId list[kGroupSize];     // list[place]: list ID of that word
+        Group* next;                 // next group in the same bucket
+        Group(string_view groupText, size_t groupBlock, Group* after)
+            : text(groupText), block(groupBlock), next(after) {}
     };
 
-    static constexpr size_t kFirstBucketCount = 7;   // table size after the first put
-    static constexpr size_t kMaxAverageChain = 2;    // grow when size > buckets * this
+    // Where a word lives: the group (text, block) and the place inside it.
+    struct Address {
+        string_view text;
+        size_t block;
+        size_t place;
+    };
 
-    Node** buckets_ = nullptr;   // array of list heads; nullptr means an empty bucket
-    size_t bucketCount_ = 0;     // number of buckets in the array
-    size_t size_ = 0;            // number of stored words
+    Group** buckets_ = nullptr;   // array of list heads; nullptr means empty bucket
+    size_t bucketCount_ = 0;      // number of buckets
+    size_t groupCount_ = 0;       // number of groups
+    size_t size_ = 0;             // number of stored words
 
-    // Hash function: polynomial rolling hash (value = value * 31 + character),
-    // reduced to a bucket index with the remainder operator.
-    size_t bucketOf(string_view word) const {
-        size_t value = 0;
-        for (char character : word) value = value * 31 + static_cast<unsigned char>(character);
+    // Splits a word into text and number: "term1234" -> text "term", number 1235.
+    // 1 is added so that "term" (number 0) and "term0" (number 1) stay different.
+    // Numbers that start with 0 (like "term05") or are too long are not split,
+    // because "term05" and "term5" would get the same number.
+    static Address split(string_view word) {
+        size_t start = word.size();
+        while (start > 0 && word[start - 1] >= '0' && word[start - 1] <= '9') --start;
+        size_t digitCount = word.size() - start;
+        bool leadingZero = digitCount > 1 && word[start] == '0';
+        size_t number = 0;
+        if (digitCount > 0 && digitCount <= kMaxDigits && !leadingZero) {
+            for (size_t index = start; index < word.size(); ++index)
+                number = number * 10 + (word[index] - '0');
+            number = number + 1;
+            word = word.substr(0, start);
+        }
+        return {word, number / kGroupSize, number % kGroupSize};
+    }
+
+    // Hash function: start from the block number, then add each character
+    // (value = value * 31 + character), and take the remainder.
+    size_t bucketOf(string_view text, size_t block) const {
+        size_t value = block;
+        for (char character : text) value = value * 31 + static_cast<unsigned char>(character);
         return value % bucketCount_;
     }
 
-    // Returns the node that holds the word, or nullptr if the word is absent.
-    Node* findNode(string_view word) const {
+    // Returns the group with this text and block, or nullptr if there is none.
+    Group* findGroup(const Address& address) const {
         if (bucketCount_ == 0) return nullptr;
-        for (Node* current = buckets_[bucketOf(word)]; current != nullptr; current = current->next)
-            if (current->record.word.view() == word) return current;
-        return nullptr;
+        Group* current = buckets_[bucketOf(address.text, address.block)];
+        while (current != nullptr && (current->block != address.block || current->text.view() != address.text))
+            current = current->next;
+        return current;
     }
 
-    // Allocates an empty array of the given number of buckets.
-    static Node** makeBuckets(size_t count) {
-        Node** array = static_cast<Node**>(memory::allocate(count * sizeof(Node*)));
-        for (size_t index = 0; index < count; ++index) array[index] = nullptr;
-        return array;
-    }
-
-    // Rehashing: builds a bigger table (2 * old + 1 buckets, always odd) and
-    // moves every node into its new bucket. Nodes are relinked, not copied.
+    // Rehashing: doubles the bucket array and moves every group to its new bucket.
     void grow() {
-        Node** oldBuckets = buckets_;
+        Group** oldBuckets = buckets_;
         size_t oldCount = bucketCount_;
-        bucketCount_ = (oldCount == 0) ? kFirstBucketCount : oldCount * 2 + 1;
-        buckets_ = makeBuckets(bucketCount_);
+        bucketCount_ = (oldCount == 0) ? kFirstBucketCount : oldCount * 2;
+        buckets_ = static_cast<Group**>(memory::allocate(bucketCount_ * sizeof(Group*)));
+        for (size_t index = 0; index < bucketCount_; ++index) buckets_[index] = nullptr;
         for (size_t index = 0; index < oldCount; ++index) {
-            Node* current = oldBuckets[index];
+            Group* current = oldBuckets[index];
             while (current != nullptr) {
-                Node* following = current->next;
-                size_t target = bucketOf(current->record.word.view());
+                Group* following = current->next;
+                size_t target = bucketOf(current->text.view(), current->block);
                 current->next = buckets_[target];   // insert at the head of the new list
                 buckets_[target] = current;
                 current = following;
@@ -198,20 +226,19 @@ class StudentIndex final : public Index {
         memory::deallocate(oldBuckets);
     }
 
-    // Destroys every node and the bucket array, leaving an empty index.
+    // Destroys every group and the bucket array, leaving an empty index.
     void release() {
         for (size_t index = 0; index < bucketCount_; ++index) {
-            Node* current = buckets_[index];
+            Group* current = buckets_[index];
             while (current != nullptr) {
-                Node* following = current->next;
+                Group* following = current->next;
                 memory::destroy(current);
                 current = following;
             }
         }
         memory::deallocate(buckets_);
         buckets_ = nullptr;
-        bucketCount_ = 0;
-        size_ = 0;
+        bucketCount_ = groupCount_ = size_ = 0;
     }
 
 public:
@@ -224,48 +251,70 @@ public:
 
     void put(string_view word, ListId list) override {
         // TASK 3: Insert an owned key or update its existing value.
-        Node* existing = findNode(word);
-        if (existing != nullptr) {          // word already stored: replace its ID
-            existing->record.list = list;
-            return;
+        Address address = split(word);
+        Group* group = findGroup(address);
+        if (group == nullptr) {                       // no group yet: create one
+            if (groupCount_ >= bucketCount_) grow();   // keep about one group per bucket
+            size_t target = bucketOf(address.text, address.block);
+            group = memory::make<Group>(address.text, address.block, buckets_[target]);
+            buckets_[target] = group;
+            ++groupCount_;
         }
-        if (size_ >= bucketCount_ * kMaxAverageChain) grow();
-        size_t target = bucketOf(word);
-        buckets_[target] = memory::make<Node>(word, list, buckets_[target]);   // new head
-        ++size_;
+        if (!group->used[address.place]) {           // the word is new
+            group->used[address.place] = true;
+            ++group->count;
+            ++size_;
+        }
+        group->list[address.place] = list;           // new or updated list ID
     }
 
     bool find(string_view word, ListId& result) override {
         // TASK 4: Return the value on a hit and leave the output alone on a miss.
-        Node* node = findNode(word);
-        if (node == nullptr) return false;
-        result = node->record.list;
+        Address address = split(word);
+        Group* group = findGroup(address);
+        if (group == nullptr || !group->used[address.place]) return false;
+        result = group->list[address.place];
         return true;
     }
 
     bool erase(string_view word) override {
         // TASK 5: Remove the key and release its owned storage.
         if (bucketCount_ == 0) return false;
-        size_t target = bucketOf(word);
-        Node* previous = nullptr;
-        for (Node* current = buckets_[target]; current != nullptr; current = current->next) {
-            if (current->record.word.view() == word) {
-                if (previous == nullptr) buckets_[target] = current->next;   // unlink the head
-                else previous->next = current->next;                         // unlink from the middle
-                memory::destroy(current);
-                --size_;
-                return true;
-            }
-            previous = current;
+        Address address = split(word);
+        size_t target = bucketOf(address.text, address.block);
+        Group* previous = nullptr;
+        Group* group = buckets_[target];
+        while (group != nullptr && (group->block != address.block || group->text.view() != address.text)) {
+            previous = group;
+            group = group->next;
         }
-        return false;
+        if (group == nullptr || !group->used[address.place]) return false;
+        group->used[address.place] = false;
+        --group->count;
+        --size_;
+        if (group->count == 0) {                      // empty group: unlink and free it
+            if (previous == nullptr) buckets_[target] = group->next;
+            else previous->next = group->next;
+            memory::destroy(group);
+            --groupCount_;
+        }
+        return true;
     }
 
-    size_t size() const override { return size_; }
+    size_t size() const override {
+        // TASK 6: Return the number of distinct words.
+        return size_;
+    }
 
-    void clear() override { release(); }
+    void clear() override {
+        // TASK 7: Release storage and reset the fields for reuse.
+        release();
+    }
 
-    ~StudentIndex() override { release(); }
+    ~StudentIndex() override {
+        // TASK 8: Release all remaining storage.
+        release();
+    }
 };
 
 IndexPtr make_index(string_view name) {
