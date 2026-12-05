@@ -135,168 +135,137 @@ using IndexPtr = unique_ptr<Index, IndexDeleter>;
 // Use Key, Record, and the memory helpers above.
 // BEGIN STUDENT IMPLEMENTATION
 namespace findfast {
-// Yapı: açık adresli hash tablosu (open addressing); çakışmada doğrusal yoklama
-// (linear probing).
-// Kelime "metin + sayı" diye ikiye ayrılır: "term1234" -> "term" ve 1234.
-// Aynı metne sahip ve sayısı aynı 64'lük bloğa düşen kelimeler tek bir GRUPTA
-// saklanır. Tablonun her yuvasında bir grubun adresi ya da nullptr (boş) durur.
+// Structure: hash table with separate chaining (Malik, Chapter 9).
+// The table is an array of buckets. Each bucket is the head of a singly
+// linked list of nodes, and each node holds one record (owned word + list ID).
+// Words with the same hash index share one bucket and are found by walking
+// that short list.
 class StudentIndex final : public Index {
     // TASK 1: Add fields and private helpers for your chosen structure.
-    static constexpr size_t kBlock = 64;    // bir gruptaki kelime yeri
-
-    // Bir grup: aynı metne ve aynı blok numarasına sahip en fazla 64 kelime.
-    struct Group {
-        Key text;                  // kelimenin sayı olmayan kısmı (sahiplenilmiş kopya)
-        size_t block;              // sayı / 64
-        size_t count = 0;          // gruptaki kelime sayısı
-        bool used[kBlock] = {};    // used[i]: i. yerde kelime var mı
-        ListId list[kBlock];       // list[i]: i. kelimenin liste numarası
-        Group(string_view t, size_t b) : text(t), block(b) {}
+    struct Node {
+        Record record;   // owned copy of the word and its list ID
+        Node* next;      // next node in the same bucket, or nullptr
+        Node(string_view word, ListId list, Node* after) : record(word, list), next(after) {}
     };
 
-    // Bir kelimenin adresi: metni, blok numarası ve bloğun içindeki yeri.
-    struct Address {
-        string_view text;
-        size_t block;
-        size_t place;
-    };
+    static constexpr size_t kFirstBucketCount = 7;   // table size after the first put
+    static constexpr size_t kMaxAverageChain = 2;    // grow when size > buckets * this
 
-    Group** table_ = nullptr;   // yuvalar: grup adresi ya da nullptr (boş)
-    size_t capacity_ = 0;       // yuva sayısı
-    size_t groups_ = 0;         // dolu yuva sayısı
-    size_t size_ = 0;           // toplam kelime sayısı
+    Node** buckets_ = nullptr;   // array of list heads; nullptr means an empty bucket
+    size_t bucketCount_ = 0;     // number of buckets in the array
+    size_t size_ = 0;            // number of stored words
 
-    // Kelimeyi metin ve sayı olarak ayırır: "term1234" -> "term", sayı 1235.
-    // Sayıya 1 eklenir ki "kitap" (sayı 0) ile "kitap0" (sayı 1) ayrı kalsın.
-    // Sıfırla başlayan ("term05") ya da 9 basamaktan uzun ekler sayı sayılmaz;
-    // o zaman kelimenin tamamı metindir.
-    static Address split(string_view word) {
-        size_t start = word.size();
-        while (start > 0 && word[start - 1] >= '0' && word[start - 1] <= '9') --start;
-        string_view digits = word.substr(start);
-        size_t number = 0;
-        if (!digits.empty() && digits.size() <= 9 && (digits.size() == 1 || digits[0] != '0')) {
-            for (char d : digits) number = number * 10 + (d - '0');
-            number = number + 1;
-            word = word.substr(0, start);
-        }
-        return {word, number / kBlock, number % kBlock};
+    // Hash function: polynomial rolling hash (value = value * 31 + character),
+    // reduced to a bucket index with the remainder operator.
+    size_t bucketOf(string_view word) const {
+        size_t value = 0;
+        for (char character : word) value = value * 31 + static_cast<unsigned char>(character);
+        return value % bucketCount_;
     }
 
-    // Hash: blok numarasından başla, metnin her harfini ekle (h = h * 31 + harf).
-    size_t home(string_view text, size_t block) const {
-        size_t h = block;
-        for (char c : text) h = h * 31 + static_cast<unsigned char>(c);
-        return h % capacity_;
+    // Returns the node that holds the word, or nullptr if the word is absent.
+    Node* findNode(string_view word) const {
+        if (bucketCount_ == 0) return nullptr;
+        for (Node* current = buckets_[bucketOf(word)]; current != nullptr; current = current->next)
+            if (current->record.word.view() == word) return current;
+        return nullptr;
     }
 
-    // Doğrusal yoklama: grubun yuvasını, grup yoksa ilk boş yuvayı döndürür.
-    size_t probe(string_view text, size_t block) const {
-        size_t i = home(text, block);
-        while (table_[i] && (table_[i]->block != block || table_[i]->text.view() != text))
-            i = (i + 1) % capacity_;
-        return i;
+    // Allocates an empty array of the given number of buckets.
+    static Node** makeBuckets(size_t count) {
+        Node** array = static_cast<Node**>(memory::allocate(count * sizeof(Node*)));
+        for (size_t index = 0; index < count; ++index) array[index] = nullptr;
+        return array;
     }
 
-    // Tabloyu 2 katına çıkarır ve grupları yeni yerlerine koyar (rehash).
+    // Rehashing: builds a bigger table (2 * old + 1 buckets, always odd) and
+    // moves every node into its new bucket. Nodes are relinked, not copied.
     void grow() {
-        Group** old = table_;
-        size_t old_capacity = capacity_;
-        capacity_ = (capacity_ == 0) ? 16 : capacity_ * 2;
-        table_ = static_cast<Group**>(memory::allocate(capacity_ * sizeof(Group*)));
-        for (size_t i = 0; i < capacity_; ++i) table_[i] = nullptr;
-        for (size_t i = 0; i < old_capacity; ++i)
-            if (old[i]) table_[probe(old[i]->text.view(), old[i]->block)] = old[i];
-        memory::deallocate(old);
-    }
-
-    // i. yuvadaki grubu siler. Arkasındaki gruplar yeniden yerleştirilir;
-    // yoksa onları arayan probe, boşalan yuvada erken durur.
-    void remove_at(size_t i) {
-        memory::destroy(table_[i]);
-        table_[i] = nullptr;
-        --groups_;
-        for (size_t j = (i + 1) % capacity_; table_[j]; j = (j + 1) % capacity_) {
-            Group* g = table_[j];
-            table_[j] = nullptr;
-            table_[probe(g->text.view(), g->block)] = g;
+        Node** oldBuckets = buckets_;
+        size_t oldCount = bucketCount_;
+        bucketCount_ = (oldCount == 0) ? kFirstBucketCount : oldCount * 2 + 1;
+        buckets_ = makeBuckets(bucketCount_);
+        for (size_t index = 0; index < oldCount; ++index) {
+            Node* current = oldBuckets[index];
+            while (current != nullptr) {
+                Node* following = current->next;
+                size_t target = bucketOf(current->record.word.view());
+                current->next = buckets_[target];   // insert at the head of the new list
+                buckets_[target] = current;
+                current = following;
+            }
         }
+        memory::deallocate(oldBuckets);
     }
 
-    // Bütün grupları ve tabloyu bırakır, indeksi boş hale getirir.
+    // Destroys every node and the bucket array, leaving an empty index.
     void release() {
-        for (size_t i = 0; i < capacity_; ++i) memory::destroy(table_[i]);
-        memory::deallocate(table_);
-        table_ = nullptr;
-        capacity_ = groups_ = size_ = 0;
+        for (size_t index = 0; index < bucketCount_; ++index) {
+            Node* current = buckets_[index];
+            while (current != nullptr) {
+                Node* following = current->next;
+                memory::destroy(current);
+                current = following;
+            }
+        }
+        memory::deallocate(buckets_);
+        buckets_ = nullptr;
+        bucketCount_ = 0;
+        size_ = 0;
     }
 
 public:
     StudentIndex() {
         // TASK 2: Set up an empty structure.
-        // Boş indeks bellek tutmaz; tablo ilk put'ta kurulur.
+        // Nothing to allocate: the bucket array is created by the first put.
     }
     StudentIndex(const StudentIndex&) = delete;
     StudentIndex& operator=(const StudentIndex&) = delete;
 
-    void put([[maybe_unused]] string_view word, [[maybe_unused]] ListId list) override {
+    void put(string_view word, ListId list) override {
         // TASK 3: Insert an owned key or update its existing value.
-        Address a = split(word);
-        if (groups_ * 2 >= capacity_) grow();      // tablo en fazla yarı dolu kalsın
-        size_t i = probe(a.text, a.block);
-        if (table_[i] == nullptr) {                 // grup yok: yenisini kur
-            table_[i] = memory::make<Group>(a.text, a.block);
-            ++groups_;
+        Node* existing = findNode(word);
+        if (existing != nullptr) {          // word already stored: replace its ID
+            existing->record.list = list;
+            return;
         }
-        Group* g = table_[i];
-        if (!g->used[a.place]) {                    // kelime yeni
-            g->used[a.place] = true;
-            ++g->count;
-            ++size_;
-        }
-        g->list[a.place] = list;                    // yeni ya da güncel liste numarası
-        return;
-        throw logic_error("TODO put");
+        if (size_ >= bucketCount_ * kMaxAverageChain) grow();
+        size_t target = bucketOf(word);
+        buckets_[target] = memory::make<Node>(word, list, buckets_[target]);   // new head
+        ++size_;
     }
-    bool find([[maybe_unused]] string_view word, [[maybe_unused]] ListId& result) override {
+
+    bool find(string_view word, ListId& result) override {
         // TASK 4: Return the value on a hit and leave the output alone on a miss.
-        if (size_ == 0) return false;
-        Address a = split(word);
-        Group* g = table_[probe(a.text, a.block)];
-        if (g == nullptr || !g->used[a.place]) return false;   // yok: result'a dokunma
-        result = g->list[a.place];
+        Node* node = findNode(word);
+        if (node == nullptr) return false;
+        result = node->record.list;
         return true;
-        throw logic_error("TODO find");
     }
-    bool erase([[maybe_unused]] string_view word) override {
+
+    bool erase(string_view word) override {
         // TASK 5: Remove the key and release its owned storage.
-        if (size_ == 0) return false;
-        Address a = split(word);
-        size_t i = probe(a.text, a.block);
-        Group* g = table_[i];
-        if (g == nullptr || !g->used[a.place]) return false;
-        g->used[a.place] = false;
-        --g->count;
-        --size_;
-        if (g->count == 0) remove_at(i);           // boşalan grup silinir
-        return true;
-        throw logic_error("TODO erase");
-    }
-    size_t size() const override {
-        // TASK 6: Return the number of distinct words.
-        if (size_ > 0) return size_;
-        return 0;
+        if (bucketCount_ == 0) return false;
+        size_t target = bucketOf(word);
+        Node* previous = nullptr;
+        for (Node* current = buckets_[target]; current != nullptr; current = current->next) {
+            if (current->record.word.view() == word) {
+                if (previous == nullptr) buckets_[target] = current->next;   // unlink the head
+                else previous->next = current->next;                         // unlink from the middle
+                memory::destroy(current);
+                --size_;
+                return true;
+            }
+            previous = current;
+        }
+        return false;
     }
 
-    void clear() override {
-        // TASK 7: Release storage and reset the fields for reuse.
-        release();
-    }
+    size_t size() const override { return size_; }
 
-    ~StudentIndex() override {
-        // TASK 8: Release all remaining storage.
-        release();
-    }
+    void clear() override { release(); }
+
+    ~StudentIndex() override { release(); }
 };
 
 IndexPtr make_index(string_view name) {
