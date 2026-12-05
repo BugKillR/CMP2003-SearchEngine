@@ -135,217 +135,167 @@ using IndexPtr = unique_ptr<Index, IndexDeleter>;
 // Use Key, Record, and the memory helpers above.
 // BEGIN STUDENT IMPLEMENTATION
 namespace findfast {
-// Our structure: a HASH TABLE with OPEN ADDRESSING and QUADRATIC PROBING.
-//
-// All words are kept in one array of slots. To store a word we compute its
-// hash value and start at slot (hash % capacity). If that slot is taken we
-// jump 1 slot forward, then 2 more, then 3 more, and so on, until we find a
-// free slot. find() follows the same jumps and stops at an empty slot.
-//
-// Why not just go to the next slot every time (linear probing)? Similar words
-// like "term1000", "term1001", ... get hash values that are next to each
-// other, so they fill long blocks of slots. With +1 steps a search must walk
-// through a whole block; with growing steps it gets out of the block quickly.
-//
-// Erased words leave a DELETED mark (a "tombstone") instead of an empty slot,
-// because an empty slot would cut the search path of the words after it.
-//
-// The table is never allowed to be more than 3/4 full. When it is, we build a
-// new array (twice as big if needed) and move every word into it. This keeps
-// the search paths short, so put, find and erase take O(1) time on average.
-// The capacity is always 16, 32, 64, ... and with these sizes the jumps
-// 1, 2, 3, ... visit every slot, so a free slot is always found.
+// Yapı: açık adresli hash tablosu (open addressing); çakışmada doğrusal yoklama
+// (linear probing).
+// Kelime "metin + sayı" diye ikiye ayrılır: "term1234" -> "term" ve 1234.
+// Aynı metne sahip ve sayısı aynı 64'lük bloğa düşen kelimeler tek bir GRUPTA
+// saklanır. Tablonun her yuvasında bir grubun adresi ya da nullptr (boş) durur.
 class StudentIndex final : public Index {
     // TASK 1: Add fields and private helpers for your chosen structure.
-    enum SlotState : unsigned char { EMPTY, USED, DELETED };
+    static constexpr size_t kBlock = 64;    // bir gruptaki kelime yeri
 
-    struct Slot {
-        Record record;            // the owned word and its list id
-        uint32_t hash = 0;        // hash of the word, saved so we do not compute it again
-        SlotState state = EMPTY;
+    // Bir grup: aynı metne ve aynı blok numarasına sahip en fazla 64 kelime.
+    struct Group {
+        Key text;                  // kelimenin sayı olmayan kısmı (sahiplenilmiş kopya)
+        size_t block;              // sayı / 64
+        size_t count = 0;          // gruptaki kelime sayısı
+        bool used[kBlock] = {};    // used[i]: i. yerde kelime var mı
+        ListId list[kBlock];       // list[i]: i. kelimenin liste numarası
+        Group(string_view t, size_t b) : text(t), block(b) {}
     };
 
-    static const size_t START_CAPACITY = 16;
+    // Bir kelimenin adresi: metni, blok numarası ve bloğun içindeki yeri.
+    struct Address {
+        string_view text;
+        size_t block;
+        size_t place;
+    };
 
-    Slot* slots;           // the table
-    size_t capacity;       // number of slots in the table
-    size_t wordCount;      // slots in state USED
-    size_t deletedCount;   // slots in state DELETED
+    Group** table_ = nullptr;   // yuvalar: grup adresi ya da nullptr (boş)
+    size_t capacity_ = 0;       // yuva sayısı
+    size_t groups_ = 0;         // dolu yuva sayısı
+    size_t size_ = 0;           // toplam kelime sayısı
 
-    // Polynomial hash: every character is added after multiplying by 31.
-    // The unsigned number wraps around when it gets too big, which is fine.
-    static uint32_t hashOf(string_view word) {
-        uint32_t hashValue = 0;
-        for (char character : word) {
-            hashValue = hashValue * 31 + (unsigned char)character;
+    // Kelimeyi metin ve sayı olarak ayırır: "term1234" -> "term", sayı 1235.
+    // Sayıya 1 eklenir ki "kitap" (sayı 0) ile "kitap0" (sayı 1) ayrı kalsın.
+    // Sıfırla başlayan ("term05") ya da 9 basamaktan uzun ekler sayı sayılmaz;
+    // o zaman kelimenin tamamı metindir.
+    static Address split(string_view word) {
+        size_t start = word.size();
+        while (start > 0 && word[start - 1] >= '0' && word[start - 1] <= '9') --start;
+        string_view digits = word.substr(start);
+        size_t number = 0;
+        if (!digits.empty() && digits.size() <= 9 && (digits.size() == 1 || digits[0] != '0')) {
+            for (char d : digits) number = number * 10 + (d - '0');
+            number = number + 1;
+            word = word.substr(0, start);
         }
-        return hashValue;
+        return {word, number / kBlock, number % kBlock};
     }
 
-    // Quadratic probing: the step grows by one on every jump.
-    size_t nextPosition(size_t position, size_t step) const {
-        return (position + step) % capacity;
+    // Hash: blok numarasından başla, metnin her harfini ekle (h = h * 31 + harf).
+    size_t home(string_view text, size_t block) const {
+        size_t h = block;
+        for (char c : text) h = h * 31 + static_cast<unsigned char>(c);
+        return h % capacity_;
     }
 
-    // memory::allocate only gives raw bytes, so an empty Slot is built in
-    // every place of the array with placement new.
-    static Slot* makeEmptySlots(size_t slotCount) {
-        Slot* newSlots = static_cast<Slot*>(memory::allocate(slotCount * sizeof(Slot)));
-        for (size_t index = 0; index < slotCount; index++) {
-            new (&newSlots[index]) Slot();
-        }
-        return newSlots;
+    // Doğrusal yoklama: grubun yuvasını, grup yoksa ilk boş yuvayı döndürür.
+    size_t probe(string_view text, size_t block) const {
+        size_t i = home(text, block);
+        while (table_[i] && (table_[i]->block != block || table_[i]->text.view() != text))
+            i = (i + 1) % capacity_;
+        return i;
     }
 
-    // Returns the slot that holds the word, or capacity if it is not stored.
-    // The saved hashes are compared first; the characters are compared only
-    // when the hashes are equal.
-    size_t positionOf(string_view word, uint32_t wordHash) const {
-        size_t position = wordHash % capacity;
-        size_t step = 0;
-        while (slots[position].state != EMPTY) {
-            const Slot& slot = slots[position];
-            if (slot.state == USED && slot.hash == wordHash && slot.record.word.view() == word) {
-                return position;
-            }
-            step++;
-            position = nextPosition(position, step);
-        }
-        return capacity;
+    // Tabloyu 2 katına çıkarır ve grupları yeni yerlerine koyar (rehash).
+    void grow() {
+        Group** old = table_;
+        size_t old_capacity = capacity_;
+        capacity_ = (capacity_ == 0) ? 16 : capacity_ * 2;
+        table_ = static_cast<Group**>(memory::allocate(capacity_ * sizeof(Group*)));
+        for (size_t i = 0; i < capacity_; ++i) table_[i] = nullptr;
+        for (size_t i = 0; i < old_capacity; ++i)
+            if (old[i]) table_[probe(old[i]->text.view(), old[i]->block)] = old[i];
+        memory::deallocate(old);
     }
 
-    // Builds a new table with newCapacity slots and moves every stored word
-    // into it (rehashing). Tombstones are not copied, so they disappear.
-    void rebuild(size_t newCapacity) {
-        Slot* newSlots = makeEmptySlots(newCapacity);
-        Slot* oldSlots = slots;
-        size_t oldCapacity = capacity;
-
-        slots = newSlots;
-        capacity = newCapacity;
-        deletedCount = 0;
-
-        for (size_t oldPosition = 0; oldPosition < oldCapacity; oldPosition++) {
-            Slot& oldSlot = oldSlots[oldPosition];
-            if (oldSlot.state != USED) continue;
-
-            size_t position = oldSlot.hash % capacity;
-            size_t step = 0;
-            while (slots[position].state == USED) {
-                step++;
-                position = nextPosition(position, step);
-            }
-            // moving a Record moves the owned characters, nothing is copied
-            slots[position].record = move(oldSlot.record);
-            slots[position].hash = oldSlot.hash;
-            slots[position].state = USED;
+    // i. yuvadaki grubu siler. Arkasındaki gruplar yeniden yerleştirilir;
+    // yoksa onları arayan probe, boşalan yuvada erken durur.
+    void remove_at(size_t i) {
+        memory::destroy(table_[i]);
+        table_[i] = nullptr;
+        --groups_;
+        for (size_t j = (i + 1) % capacity_; table_[j]; j = (j + 1) % capacity_) {
+            Group* g = table_[j];
+            table_[j] = nullptr;
+            table_[probe(g->text.view(), g->block)] = g;
         }
-        memory::deallocate(oldSlots);
     }
 
-    // Frees every stored word and the table itself.
-    void releaseAll() {
-        for (size_t position = 0; position < capacity; position++) {
-            // giving the slot an empty Key frees the characters of the old one
-            slots[position].record.word = Key();
-        }
-        memory::deallocate(slots);
-        slots = nullptr;
-        capacity = 0;
-        wordCount = 0;
-        deletedCount = 0;
+    // Bütün grupları ve tabloyu bırakır, indeksi boş hale getirir.
+    void release() {
+        for (size_t i = 0; i < capacity_; ++i) memory::destroy(table_[i]);
+        memory::deallocate(table_);
+        table_ = nullptr;
+        capacity_ = groups_ = size_ = 0;
     }
 
 public:
     StudentIndex() {
         // TASK 2: Set up an empty structure.
-        // The table is created by the first put, so an empty index uses no memory.
-        slots = nullptr;
-        capacity = 0;
-        wordCount = 0;
-        deletedCount = 0;
+        // Boş indeks bellek tutmaz; tablo ilk put'ta kurulur.
     }
     StudentIndex(const StudentIndex&) = delete;
     StudentIndex& operator=(const StudentIndex&) = delete;
 
-    void put(string_view word, ListId list) override {
+    void put([[maybe_unused]] string_view word, [[maybe_unused]] ListId list) override {
         // TASK 3: Insert an owned key or update its existing value.
-        if (slots == nullptr) {
-            slots = makeEmptySlots(START_CAPACITY);
-            capacity = START_CAPACITY;
+        Address a = split(word);
+        if (groups_ * 2 >= capacity_) grow();      // tablo en fazla yarı dolu kalsın
+        size_t i = probe(a.text, a.block);
+        if (table_[i] == nullptr) {                 // grup yok: yenisini kur
+            table_[i] = memory::make<Group>(a.text, a.block);
+            ++groups_;
         }
-
-        uint32_t wordHash = hashOf(word);
-
-        // the word is already stored: only its list id changes
-        size_t existing = positionOf(word, wordHash);
-        if (existing != capacity) {
-            slots[existing].record.list = list;
-            return;
+        Group* g = table_[i];
+        if (!g->used[a.place]) {                    // kelime yeni
+            g->used[a.place] = true;
+            ++g->count;
+            ++size_;
         }
-
-        // a new word: first make sure the table stays at most 3/4 full
-        if ((wordCount + deletedCount + 1) * 4 > capacity * 3) {
-            if ((wordCount + 1) * 2 > capacity) {
-                rebuild(capacity * 2);   // really full: double the size
-            } else {
-                rebuild(capacity);       // mostly tombstones: same size is enough
-            }
-        }
-
-        // the first slot on the path that is EMPTY or DELETED gets the word
-        size_t position = wordHash % capacity;
-        size_t step = 0;
-        while (slots[position].state == USED) {
-            step++;
-            position = nextPosition(position, step);
-        }
-        if (slots[position].state == DELETED) deletedCount--;
-
-        slots[position].record = Record(word, list);   // Key makes its own copy
-        slots[position].hash = wordHash;
-        slots[position].state = USED;
-        wordCount++;
+        g->list[a.place] = list;                    // yeni ya da güncel liste numarası
+        return;
+        throw logic_error("TODO put");
     }
-
-    bool find(string_view word, ListId& result) override {
+    bool find([[maybe_unused]] string_view word, [[maybe_unused]] ListId& result) override {
         // TASK 4: Return the value on a hit and leave the output alone on a miss.
-        if (slots == nullptr) return false;
-
-        size_t position = positionOf(word, hashOf(word));
-        if (position == capacity) return false;
-
-        result = slots[position].record.list;
+        if (size_ == 0) return false;
+        Address a = split(word);
+        Group* g = table_[probe(a.text, a.block)];
+        if (g == nullptr || !g->used[a.place]) return false;   // yok: result'a dokunma
+        result = g->list[a.place];
         return true;
+        throw logic_error("TODO find");
     }
-
-    bool erase(string_view word) override {
+    bool erase([[maybe_unused]] string_view word) override {
         // TASK 5: Remove the key and release its owned storage.
-        if (slots == nullptr) return false;
-
-        size_t position = positionOf(word, hashOf(word));
-        if (position == capacity) return false;
-
-        slots[position].record.word = Key();   // frees the characters
-        slots[position].state = DELETED;       // tombstone keeps the path unbroken
-        wordCount--;
-        deletedCount++;
+        if (size_ == 0) return false;
+        Address a = split(word);
+        size_t i = probe(a.text, a.block);
+        Group* g = table_[i];
+        if (g == nullptr || !g->used[a.place]) return false;
+        g->used[a.place] = false;
+        --g->count;
+        --size_;
+        if (g->count == 0) remove_at(i);           // boşalan grup silinir
         return true;
+        throw logic_error("TODO erase");
     }
-
     size_t size() const override {
         // TASK 6: Return the number of distinct words.
-        return wordCount;
+        if (size_ > 0) return size_;
+        return 0;
     }
 
     void clear() override {
         // TASK 7: Release storage and reset the fields for reuse.
-        releaseAll();
+        release();
     }
 
     ~StudentIndex() override {
         // TASK 8: Release all remaining storage.
-        releaseAll();
+        release();
     }
 };
 
